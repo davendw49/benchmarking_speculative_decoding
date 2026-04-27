@@ -1,55 +1,94 @@
-# Qwen3.5 Draft-Scaling Experiment on Spec-Bench
-### 8× H100 80GB · vLLM 0.19.x · No SLURM
+# Qwen3 Draft-Model Scaling Study on Spec-Bench
+
+Systematic measurement of **token acceptance rate (α)** and **wall-clock speedup**
+across different draft model sizes using [Spec-Bench](https://github.com/hemingkx/Spec-Bench).
 
 ---
 
-## Setup (one-time)
+## Why Qwen3
 
-```bash
-# 1. Clone Spec-Bench
-git clone https://github.com/hemingkx/Spec-Bench
-cd Spec-Bench
-
-# 2. Install dependencies
-/venv/ellm/bin/pip install -r requirements.txt
-/venv/ellm/bin/pip install seaborn pandas matplotlib
-
-# 3. Copy experiment files
-cp /path/to/specbench_final/evaluation/inference_sps_multigpu.py  evaluation/
-cp /path/to/specbench_final/evaluation/inference_baseline_vllm.py evaluation/
-cp /path/to/specbench_final/scripts/collect_results.py            scripts/
-
-# 4. Patch vLLM (required — allows Qwen3.5 as external draft model)
-python3 /path/to/specbench_final/patches/patch_vllm.py
-```
+Qwen3 is a pure text model with standard transformer architecture (no VLM, no M-RoPE,
+no hybrid attention), making it fully compatible with vLLM's `draft_model` speculative
+decoding out of the box — no patches required.
 
 ---
 
 ## Experiment Matrix
 
-| Draft    | 27B-dense | 35B-MoE | 122B-MoE | 397B-MoE |
-|----------|:---------:|:-------:|:--------:|:--------:|
-| 0.8B     | ✓ 2GPU    | ✓ 2GPU  | ✓ 4GPU   | ✓ 8GPU   |
-| 2B       | ✓ 2GPU    | ✓ 2GPU  | ✓ 4GPU   | ✓ 8GPU   |
-| 4B       | ✓ 2GPU    | ✓ 2GPU  | ✓ 4GPU   | ✓ 8GPU   |
-| 9B       | ✓ 2GPU    | ✓ 2GPU  | ✓ 4GPU   | ✓ 8GPU   |
-| 27B      | — (same)  | ✓ 2GPU  | ✓ 4GPU   | ✓ 8GPU   |
-| baseline | ✓ 2GPU    | ✓ 2GPU  | ✓ 4GPU   | ✓ 8GPU   |
+| Draft    | 8B-dense | 14B-dense | 30B-A3B (MoE) | 235B-A22B (MoE, FP8) |
+|----------|:--------:|:---------:|:-------------:|:--------------------:|
+| 0.6B     | ✓        | ✓         | ✓             | ✓                    |
+| 1.7B     | ✓        | ✓         | ✓             | ✓                    |
+| 4B       | ✓        | ✓         | ✓             | ✓                    |
+| 8B       | —        | ✓         | ✓             | ✓                    |
+| 14B      | ✓        | —         | ✓             | ✓                    |
+| baseline | ✓        | ✓         | ✓             | ✓                    |
+
+**γ sweep**: 2, 4, 6, 8, 10, 12 (on best draft per target)
+
+---
+
+## Repo Structure
+
+```
+.
+├── evaluation/
+│   ├── inference_sps_multigpu.py      # SpS with vLLM draft_model
+│   └── inference_baseline_vllm.py     # Baseline autoregressive
+├── scripts/
+│   └── collect_results.py             # Aggregate results + plots
+├── data/
+│   └── spec_bench/
+│       └── */acceptance_summary.json  # Results (tracked)
+├── analysis/
+│   └── results_summary.csv            # Summary table (tracked)
+├── run_experiments.sh                 # Main sweep driver
+├── download_models.sh                 # Download Qwen3 models
+├── setup_env.sh                       # Install dependencies
+└── README.md
+```
+
+---
+
+## Setup
+
+```bash
+# 1. Clone this repo
+git clone https://github.com/<your-username>/<repo-name>
+cd <repo-name>
+
+# 2. Clone Spec-Bench alongside
+git clone https://github.com/hemingkx/Spec-Bench
+cd Spec-Bench
+cp ../evaluation/inference_sps_multigpu.py  evaluation/
+cp ../evaluation/inference_baseline_vllm.py evaluation/
+cp ../scripts/collect_results.py            scripts/
+
+# 3. Install dependencies
+bash ../setup_env.sh
+
+# 4. Download models
+bash ../download_models.sh --background
+```
 
 ---
 
 ## Running
 
 ```bash
-cd /workspace/efficient_llm/Spec-Bench
+cd Spec-Bench
 export SPECBENCH_DIR=$(pwd)
+export PYTHON=/venv/eff_llm/bin/python
 
-# Smoke test: single pair
-bash ../run_experiments.sh --draft 9B --target 35B --gamma 5
+# Single pair smoke test
+bash ../run_experiments.sh --draft 0.6B --target 8B --gamma 5
 
-# Gamma sweep on best draft (after initial results)
+# Full draft-size sweep
+bash ../run_experiments.sh --target 30B
+
+# Gamma sweep on best draft
 for gamma in 2 4 6 8 10 12; do
-    bash ../run_experiments.sh --draft 9B --target 35B --gamma $gamma
+    bash ../run_experiments.sh --draft 4B --target 30B --gamma $gamma
 done
 
 # Full matrix
@@ -61,18 +100,10 @@ bash ../run_experiments.sh
 ## Collecting Results
 
 ```bash
-/venv/ellm/bin/python scripts/collect_results.py \
+/venv/eff_llm/bin/python scripts/collect_results.py \
     --specbench-data ./data/spec_bench \
     --out-dir        ./analysis
 ```
-
-Produces:
-- `analysis/results_summary.csv`
-- `analysis/acceptance_rate_vs_draft_size.{pdf,png}`
-- `analysis/mean_accepted_tokens_vs_draft_size.{pdf,png}`
-- `analysis/speedup_vs_draft_size.{pdf,png}`
-- `analysis/heatmap_acceptance_rate.{pdf,png}`
-- `analysis/heatmap_mean_accepted_tau.{pdf,png}`
 
 ---
 
@@ -87,18 +118,22 @@ Produces:
 
 ---
 
-## vLLM Patch Details
+## Hardware
 
-`patches/patch_vllm.py` makes 3 targeted edits to `eagle.py`:
+- 8× NVIDIA H100 80GB HBM3
+- CUDA 12.8, PyTorch 2.10
+- vLLM 0.19.1
 
-1. Removes `Qwen3_5ForConditionalGeneration` and `Qwen3_5MoeForConditionalGeneration`
-   from the hardcoded multimodal architecture list → vLLM stops treating the draft as a VLM
-2. Skips embedding sharing in `_maybe_share_embeddings` (MTP branch)
-   → avoids tensor shape mismatch (target hidden_size ≠ draft hidden_size)
-3. Skips lm_head sharing in `_maybe_share_lm_head` (MTP branch)
-   → same reason
+---
 
-To restore original vLLM:
-```bash
-python3 patches/patch_vllm.py --restore
+## Citation
+
+```bibtex
+@inproceedings{xia-etal-2024-unlocking,
+  title     = {Unlocking Efficiency in Large Language Model Inference:
+               A Comprehensive Survey of Speculative Decoding},
+  author    = {Xia, Heming and others},
+  booktitle = {Findings of ACL 2024},
+  year      = {2024},
+}
 ```
