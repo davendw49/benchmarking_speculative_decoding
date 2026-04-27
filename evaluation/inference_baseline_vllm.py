@@ -32,7 +32,9 @@ def parse_args():
     p.add_argument("--max-new-tokens", type=int, default=512)
     p.add_argument("--question-begin", type=int, default=None)
     p.add_argument("--question-end",   type=int, default=None)
+    p.add_argument("--max-model-len", type=int, default=None)
     p.add_argument("--gpu-memory-utilization", type=float, default=0.90)
+    p.add_argument("--enable-expert-parallel", action="store_true", default=False)
     return p.parse_args()
 
 
@@ -78,6 +80,8 @@ def main():
         gpu_memory_utilization = args.gpu_memory_utilization,
         trust_remote_code      = True,
         enforce_eager          = False,
+        **({"enable_expert_parallel": True} if getattr(args, "enable_expert_parallel", False) else {}),
+        **({"max_model_len": args.max_model_len} if getattr(args, "max_model_len", None) else {}),
     )
 
     sampling_params = SamplingParams(

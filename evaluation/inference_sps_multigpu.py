@@ -1,24 +1,11 @@
 """
-evaluation/inference_sps_multigpu.py
-─────────────────────────────────────
-Speculative Sampling for Qwen3 series using vLLM's native draft_model method.
-
-Qwen3 is a pure text model (no VLM, no M-RoPE, standard transformer),
-fully supported by vLLM's draft_model speculative decoding — no patches needed.
-
-Usage:
-    python -m evaluation.inference_sps_multigpu \
-        --model-path    /workspace/efficient_llm/models/Qwen3-30B-A3B \
-        --drafter-path  /workspace/efficient_llm/models/Qwen3-8B \
-        --model-id      qwen3-30B-sps-draft8B-gamma5-temp0.0 \
-        --num-gpus      2 \
-        --draft-tensor-parallel-size 1 \
-        --num-spec-tokens 5
+inference_sps_multigpu.py — hooks SpecDecodingStats via shared memory counter
 """
 
 import argparse
 import json
 import time
+import multiprocessing
 from pathlib import Path
 
 try:
@@ -39,27 +26,25 @@ def parse_args():
     p.add_argument("--model-id",                  required=True)
     p.add_argument("--bench-name",                default="spec_bench")
     p.add_argument("--temperature",               type=float, default=0.0)
-    p.add_argument("--dtype",                     default="bfloat16",
-                   choices=["float16", "bfloat16", "float32"])
-    p.add_argument("--num-gpus",                  type=int, default=2,
-                   help="Tensor-parallel size for target model")
-    p.add_argument("--draft-tensor-parallel-size",type=int, default=1,
-                   help="TP for draft model (1 recommended per vLLM docs)")
-    p.add_argument("--num-spec-tokens",           type=int, default=5,
-                   help="γ: speculative tokens per step")
+    p.add_argument("--dtype",                     default="bfloat16")
+    p.add_argument("--num-gpus",                  type=int, default=1)
+    p.add_argument("--draft-tensor-parallel-size",type=int, default=None)
+    p.add_argument("--num-spec-tokens",           type=int, default=5)
     p.add_argument("--max-new-tokens",            type=int, default=512)
     p.add_argument("--question-begin",            type=int, default=None)
     p.add_argument("--question-end",              type=int, default=None)
+    p.add_argument("--max-model-len", type=int, default=None)
     p.add_argument("--gpu-memory-utilization",    type=float, default=0.85)
+    p.add_argument("--enable-expert-parallel", action="store_true", default=False)
     return p.parse_args()
 
 
-def format_prompt(question: dict, tokenizer) -> str:
+def format_prompt(question, tokenizer):
     messages = [{"role": "user", "content": question["turns"][0]}]
     try:
         return tokenizer.apply_chat_template(
             messages, tokenize=False, add_generation_prompt=True,
-            enable_thinking=False,   # non-thinking mode for fair comparison
+            enable_thinking=False,
         )
     except Exception:
         try:
@@ -70,10 +55,49 @@ def format_prompt(question: dict, tokenizer) -> str:
             return f"USER: {question['turns'][0]}\nASSISTANT:"
 
 
+def patch_spec_decoding_stats():
+    """
+    Patch SpecDecodingStats.observe() which is called in the scheduler
+    (same process as EngineCore) to write totals into a shared file.
+    Uses /tmp file so both main process and EngineCore subprocess can access it.
+    """
+    import os, json
+    from vllm.v1.spec_decode.metrics import SpecDecodingStats
+
+    STATS_FILE = "/tmp/vllm_spec_stats.json"
+    # Reset
+    with open(STATS_FILE, "w") as f:
+        json.dump({"num_drafts": 0, "num_draft_tokens": 0, "num_accepted_tokens": 0}, f)
+
+    original_new = SpecDecodingStats.new.__func__ if hasattr(SpecDecodingStats.new, '__func__') else SpecDecodingStats.new
+
+    # Patch the observe method on SpecDecodingMetrics instead
+    from vllm.v1.spec_decode.metrics import SpecDecodingLogging
+    original_observe = SpecDecodingLogging.observe
+
+    def patched_observe(self, spec_decoding_stats):
+        # Write to shared file
+        try:
+            with open(STATS_FILE, "r") as f:
+                acc = json.load(f)
+            acc["num_drafts"]          += spec_decoding_stats.num_drafts
+            acc["num_draft_tokens"]    += spec_decoding_stats.num_draft_tokens
+            acc["num_accepted_tokens"] += spec_decoding_stats.num_accepted_tokens
+            with open(STATS_FILE, "w") as f:
+                json.dump(acc, f)
+        except Exception:
+            pass
+        return original_observe(self, spec_decoding_stats)
+
+    SpecDecodingLogging.observe = patched_observe
+    return STATS_FILE
+
+
 def main():
     args = parse_args()
     from vllm import LLM, SamplingParams
     from transformers import AutoTokenizer
+    import json
 
     bench_dir  = Path(f"data/{args.bench_name}")
     output_dir = bench_dir / args.model_id
@@ -88,9 +112,14 @@ def main():
     tokenizer = AutoTokenizer.from_pretrained(args.model_path, trust_remote_code=True)
     prompts   = [format_prompt(q, tokenizer) for q in questions]
 
+    draft_tp = args.draft_tensor_parallel_size or args.num_gpus
+
     print(f"[vLLM] target  : {args.model_path}  (TP={args.num_gpus})")
-    print(f"[vLLM] draft   : {args.drafter_path}  (TP={args.draft_tensor_parallel_size})")
+    print(f"[vLLM] draft   : {args.drafter_path}  (TP={draft_tp})")
     print(f"[vLLM] γ={args.num_spec_tokens} | dtype={args.dtype}")
+
+    stats_file = patch_spec_decoding_stats()
+    print(f"[patch] SpecDecodingLogging.observe hooked → {stats_file}")
 
     llm = LLM(
         model                    = args.model_path,
@@ -98,14 +127,18 @@ def main():
         dtype                    = args.dtype,
         gpu_memory_utilization   = args.gpu_memory_utilization,
         trust_remote_code        = True,
-        enforce_eager            = False,     # allow cudagraph for speed
-        enable_chunked_prefill   = False,     # required for spec-decode
+        enforce_eager            = False,
+        **({"enable_expert_parallel": True} if getattr(args, "enable_expert_parallel", False) else {}),
+        enable_chunked_prefill   = False,
+        disable_log_stats        = False,
         speculative_config       = {
             "method":                     "draft_model",
             "model":                      args.drafter_path,
             "num_speculative_tokens":     args.num_spec_tokens,
-            "draft_tensor_parallel_size": args.draft_tensor_parallel_size,
+            "draft_tensor_parallel_size": draft_tp,
+            "max_model_len":              args.max_model_len or 32768,  # ← 加这行
         },
+        max_model_len = args.max_model_len, 
     )
 
     sampling_params = SamplingParams(
@@ -118,38 +151,43 @@ def main():
     outputs = llm.generate(prompts, sampling_params)
     wall    = time.perf_counter() - t0
 
-    total_tokens   = sum(len(o.outputs[0].token_ids) for o in outputs)
-    global_tps     = total_tokens / wall
-    total_drafted  = 0
-    total_accepted = 0
+    total_tokens = sum(len(o.outputs[0].token_ids) for o in outputs)
+    global_tps   = total_tokens / wall
 
-    answers = []
-    for q, out in zip(questions, outputs):
-        o0 = out.outputs[0]
-        nd = getattr(o0, "num_drafted_tokens",          None)
-        na = getattr(o0, "num_accepted_tokens",         None)
-        ar = getattr(o0, "spec_decode_acceptance_rate", None)
-        if nd is not None: total_drafted  += nd
-        if na is not None: total_accepted += na
-        answers.append({
-            "question_id":    q["question_id"],
-            "answer_id":      args.model_id,
-            "model_id":       args.model_id,
-            "choices":        [{"index": 0, "turns": [o0.text]}],
-            "n_generated":    len(o0.token_ids),
-            "acceptance_rate": round(ar, 4) if ar is not None else None,
-        })
+    # Read stats from shared file
+    try:
+        with open(stats_file) as f:
+            acc = json.load(f)
+        nd = acc["num_draft_tokens"]
+        na = acc["num_accepted_tokens"]
+        ns = acc["num_drafts"]
+    except Exception:
+        nd = na = ns = 0
 
-    g_alpha = total_accepted / total_drafted if total_drafted > 0 else None
-    g_tau   = g_alpha * args.num_spec_tokens if g_alpha is not None else None
+    g_alpha = na / nd if nd > 0 else None
+    g_tau   = na / ns if ns > 0 else None
 
     print(f"\n{'─'*54}")
     print(f"  γ  (spec tokens/step)      = {args.num_spec_tokens}")
-    print(f"  α  (acceptance rate)       = {g_alpha}")
-    print(f"  τ  (mean accepted tokens)  = {g_tau}")
+    if g_alpha is not None:
+        print(f"  α  (acceptance rate)       = {g_alpha:.4f}")
+        print(f"  τ  (mean accepted tokens)  = {g_tau:.4f}")
+    else:
+        print(f"  α  = None  (drafted={nd}, accepted={na})")
     print(f"  throughput                 = {global_tps:.1f} tok/s")
     print(f"  total new tokens           = {total_tokens}")
     print(f"{'─'*54}\n")
+
+    answers = []
+    for q, out in zip(questions, outputs):
+        answers.append({
+            "question_id": q["question_id"],
+            "answer_id":   args.model_id,
+            "model_id":    args.model_id,
+            "choices":     [{"index": 0, "turns": [out.outputs[0].text]}],
+            "n_generated": len(out.outputs[0].token_ids),
+            "acceptance_rate": round(g_alpha, 4) if g_alpha else None,
+        })
 
     with open(output_dir / "model_answer.jsonl", "w") as f:
         for a in answers:
@@ -165,16 +203,16 @@ def main():
         "total_tokens_generated":      total_tokens,
         "total_wall_time_s":           round(wall, 2),
         "global_tokens_per_sec":       round(global_tps, 2),
-        "global_acceptance_rate":      round(g_alpha, 4) if g_alpha is not None else None,
-        "global_mean_accepted_tokens": round(g_tau,  4) if g_tau  is not None else None,
-        "total_drafted":               total_drafted,
-        "total_accepted":              total_accepted,
+        "global_acceptance_rate":      round(g_alpha, 4) if g_alpha else None,
+        "global_mean_accepted_tokens": round(g_tau,  4) if g_tau   else None,
+        "total_draft_tokens":          nd,
+        "total_accepted_tokens":       na,
+        "total_drafts":                ns,
     }
     with open(output_dir / "acceptance_summary.json", "w") as f:
         json.dump(summary, f, indent=2)
 
-    print(f"[done] answers → {output_dir}/model_answer.jsonl")
-    print(f"[done] summary → {output_dir}/acceptance_summary.json")
+    print(f"[done] → {output_dir}/acceptance_summary.json")
 
 
 if __name__ == "__main__":

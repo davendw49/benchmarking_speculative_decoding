@@ -80,6 +80,9 @@ run_baseline() {
     local tp="${TARGET_TP[$target_tag]}"
     local model_id="qwen3-${target_tag}-baseline-temp${TEMPERATURE}"
     local out="${SPECBENCH_DIR}/data/${BENCH_NAME}/${model_id}/model_answer.jsonl"
+    local extra_args=""
+    [[ "$target_tag" == "235B" ]] && extra_args="--max-model-len 32768 --enable-expert-parallel"
+
     if [[ -f "$out" ]]; then echo "[SKIP] Baseline ${target_tag} already done."; return; fi
     echo ""
     echo "──────────────────────────────────────────────────────"
@@ -94,7 +97,8 @@ run_baseline() {
             --temperature    "$TEMPERATURE" \
             --dtype          "$DTYPE" \
             --num-gpus       "$tp" \
-            --max-new-tokens "$MAX_NEW_TOKENS"
+            --max-new-tokens "$MAX_NEW_TOKENS"  \
+            $extra_args
 }
 
 run_sps_pair() {
@@ -106,6 +110,9 @@ run_sps_pair() {
     local tp="${TARGET_TP[$target_tag]}"
     local model_id="qwen3-${target_tag}-sps-draft${draft_tag}-gamma${NUM_SPEC_TOKENS}-temp${TEMPERATURE}"
     local out="${SPECBENCH_DIR}/data/${BENCH_NAME}/${model_id}/model_answer.jsonl"
+    local extra_args=""
+    [[ "$target_tag" == "235B" ]] && extra_args="--max-model-len 32768 --enable-expert-parallel"
+
     if [[ -f "$out" ]]; then echo "[SKIP] $model_id already done."; return; fi
     if [[ "$draft_path" == "$target_path" ]]; then
         echo "[SKIP] draft == target ($draft_tag), skipping."; return
@@ -128,7 +135,8 @@ run_sps_pair() {
             --num-gpus                   "$tp" \
             --draft-tensor-parallel-size "$tp" \
             --num-spec-tokens            "$NUM_SPEC_TOKENS" \
-            --max-new-tokens             "$MAX_NEW_TOKENS"
+            --max-new-tokens             "$MAX_NEW_TOKENS"  \
+            $extra_args
 }
 
 cd "$SPECBENCH_DIR"
